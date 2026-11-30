@@ -208,3 +208,48 @@ def update_startup_motion_gate(
 def imu_motion_detected(linear_accel_x, linear_accel_y, angular_velocity_z, accel_threshold, gyro_threshold):
     linear_accel_xy = math.hypot(linear_accel_x, linear_accel_y)
     return linear_accel_xy >= accel_threshold or abs(angular_velocity_z) >= gyro_threshold
+
+@dataclass
+class MotorStallState:
+    stalled: bool = False
+    high_load_since: float | None = None
+
+
+def signed_16bit(value):
+    """Dynamixel 2-byte registers (e.g. Present Load / Present Current, address 126) are signed."""
+    value = int(value) & 0xFFFF
+    return value - 65536 if value > 32767 else value
+
+
+def update_motor_stall(
+    stall_state,
+    *,
+    load_r,
+    load_l,
+    commanded,
+    now_s,
+    load_threshold,
+    min_time_s,
+    release_ratio=0.8,
+):
+    """
+    Wheel stall detection from the motors' own load (e.g. robot pushing against a barrier:
+    the wheels slip, the encoders keep counting, but the motors work much harder than when
+    driving freely).
+
+    stalled becomes True when |load| of either motor stays >= load_threshold for min_time_s
+    while the robot is commanded to move. It becomes False again as soon as the robot is not
+    commanded to move, or the load drops below release_ratio * load_threshold (hysteresis).
+    Returns True while stalled.
+    """
+    load = max(abs(load_r), abs(load_l))
+    if not commanded or load < load_threshold * release_ratio:
+        stall_state.stalled = False
+        stall_state.high_load_since = None
+        return False
+    if load >= load_threshold:
+        if stall_state.high_load_since is None:
+            stall_state.high_load_since = now_s
+        if now_s - stall_state.high_load_since >= min_time_s:
+            stall_state.stalled = True
+    return stall_state.stalled

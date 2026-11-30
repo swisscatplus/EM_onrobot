@@ -27,6 +27,12 @@ movement:
   startup_motion_gate_accel_threshold: 0.15
   startup_motion_gate_gyro_threshold: 0.12
   startup_motion_gate_imu_timeout: 0.2
+   # motor load (Dynamixel register 126) and wheel stall detection (robot pushing against a barrier)
+  motor_load_enabled: false          # publish /robot1/motor_load = [load R, load L, cmd v, cmd w]
+  motor_load_every_n: 2             # read the load every 2nd odom cycle (15 Hz) to save serial time
+  stall_detection_enabled: true    # STEP 2: set true once stall_load_threshold is measured
+  stall_load_threshold: 300.0         # XC430 Present Load: 0.1 % of max torque per unit -> 300 = 30 %
+  stall_min_time: 0.3               # s of high load (while commanded to move) before "stalled"
 
 imu:
   enabled: true
@@ -41,7 +47,7 @@ localization:
   enabled: true
   camera_backend: picamera2
   source: 0
-  camera_rate_hz: 1.0
+  camera_rate_hz: 5.0 #1.0 changed on 24.11 to test 
   processing_scale: 0.5
   transform_tolerance_sec: 0.2
   odom_lookup_timeout_sec: 0.3

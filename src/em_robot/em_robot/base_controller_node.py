@@ -6,8 +6,10 @@ from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from sensor_msgs.msg import Imu
+from std_msgs.msg import Bool, Float32MultiArray
 
 from em_robot.differential_drive import (
+    MotorStallState,
     PoseState,
     StartupMotionGateState,
     apply_pose_delta,
@@ -18,6 +20,8 @@ from em_robot.differential_drive import (
     imu_motion_detected,
     integrate_fake_motion,
     normalize_encoder_delta,
+    signed_16bit,
+    update_motor_stall,
     update_startup_motion_gate,
 )
 
@@ -31,6 +35,8 @@ except ImportError:  # pragma: no cover - depends on runtime image
 
 ADDR_TORQUE_ENABLE = 64
 ADDR_GOAL_VELOCITY = 104
+ADDR_PROFILE_ACCELERATION = 108
+ADDR_PRESENT_LOAD = 126   # X-series: "Present Load" (XL/XC) or "Present Current" (XM/XH), 2 bytes, signed
 ADDR_PRESENT_POSITION = 132
 TORQUE_ENABLE = 1
 
@@ -61,6 +67,12 @@ class BaseControllerNode(Node):
         self.declare_parameter("startup_motion_gate_accel_threshold", 0.15)
         self.declare_parameter("startup_motion_gate_gyro_threshold", 0.12)
         self.declare_parameter("startup_motion_gate_imu_timeout", 0.2)
+        # motor load (register 126) + wheel stall detection (robot pushing against a barrier)
+        self.declare_parameter("motor_load_enabled", True)            # read + publish /motor_load
+        self.declare_parameter("motor_load_every_n", 2)               # read every n odom cycles (serial time)
+        self.declare_parameter("stall_detection_enabled", False)      # hold wheel odometry while stalled
+        self.declare_parameter("stall_load_threshold", 0.0)           # raw register units, set after measuring
+        self.declare_parameter("stall_min_time", 0.3)                 # s of high load before "stalled"
 
         self.backend = self.get_parameter("backend").value
         self.max_speed = float(self.get_parameter("max_speed").value)
@@ -101,10 +113,20 @@ class BaseControllerNode(Node):
         self.startup_motion_gate_imu_timeout = float(
             self.get_parameter("startup_motion_gate_imu_timeout").value
         )
+        self.motor_load_enabled = bool(self.get_parameter("motor_load_enabled").value)
+        self.motor_load_every_n = max(1, int(self.get_parameter("motor_load_every_n").value))
+        self.stall_detection_enabled = bool(self.get_parameter("stall_detection_enabled").value)
+        self.stall_load_threshold = float(self.get_parameter("stall_load_threshold").value)
+        self.stall_min_time = float(self.get_parameter("stall_min_time").value)
+        if self.stall_detection_enabled and self.stall_load_threshold <= 0.0:
+            self.get_logger().warn("stall_detection_enabled but stall_load_threshold <= 0: stall detection OFF")
+            self.stall_detection_enabled = False
         self.max_pos_step = self.max_speed / self.odom_rate
 
         self.subscription = self.create_subscription(Twist, "cmd_vel", self.cmd_vel_callback, 10)
         self.odom_pub = self.create_publisher(Odometry, "odomWheel", 10)
+        self.motor_load_pub = self.create_publisher(Float32MultiArray, "motor_load", 10)
+        self.stalled_pub = self.create_publisher(Bool, "base_stalled", 10)
         self.odom_timer = self.create_timer(1.0 / self.odom_rate, self.odom_callback)
 
         self.pose_state = PoseState()
@@ -126,6 +148,11 @@ class BaseControllerNode(Node):
         self.last_imu_angular_velocity_z = 0.0
         self.motion_gate_state = StartupMotionGateState()
         self.startup_stall_hold_count = 0
+        self.motor_stall_state = MotorStallState()
+        self.motor_stall_count = 0
+        self.load_r = 0.0
+        self.load_l = 0.0
+        self.odom_cycle = 0
 
         if self.startup_motion_gate_enabled:
             self.imu_subscription = self.create_subscription(
@@ -181,6 +208,58 @@ class BaseControllerNode(Node):
             return None
 
         return convert_to_signed(present_position)
+
+    def _read_present_load(self, motor_id):
+        """motor load / current (register 126), signed raw value, or None on a read error"""
+        value, comm_result, error = self.packet_handler.read2ByteTxRx(
+            self.port_handler, motor_id, ADDR_PRESENT_LOAD
+        )
+        if comm_result != COMM_SUCCESS or error != 0:
+            self.get_logger().warn(
+                f"Failed to read present load for motor ID={motor_id}", throttle_duration_sec=5.0
+            )
+            return None
+        return signed_16bit(value)
+
+    def _update_motor_load(self, now):
+        """read both motors' load (every motor_load_every_n cycles), publish it, update the stall state"""
+        self.odom_cycle += 1
+        if self.odom_cycle % self.motor_load_every_n == 0:
+            load_r = self._read_present_load(self.right_motor_id)
+            load_l = self._read_present_load(self.left_motor_id)
+            if load_r is None or load_l is None:
+                return
+            self.load_r, self.load_l = float(load_r), float(load_l)
+            msg = Float32MultiArray()
+            # [load right, load left, commanded linear (m/s), commanded angular (rad/s)]
+            msg.data = [self.load_r, self.load_l,
+                        float(self.last_cmd_linear), float(self.last_cmd_angular)]
+            self.motor_load_pub.publish(msg)
+
+        if not self.stall_detection_enabled:
+            return
+        commanded = abs(self.last_cmd_linear) > 0.01 or abs(self.last_cmd_angular) > 0.05
+        was_stalled = self.motor_stall_state.stalled
+        stalled = update_motor_stall(
+            self.motor_stall_state,
+            load_r=self.load_r,
+            load_l=self.load_l,
+            commanded=commanded,
+            now_s=now.nanoseconds / 1e9,
+            load_threshold=self.stall_load_threshold,
+            min_time_s=self.stall_min_time,
+        )
+        if stalled != was_stalled:
+            if stalled:
+                self.motor_stall_count += 1
+                self.get_logger().warn(
+                    f"Wheel stall detected (load R={self.load_r:.0f}, L={self.load_l:.0f}, "
+                    f"threshold {self.stall_load_threshold:.0f}): holding wheel odometry "
+                    f"(stall #{self.motor_stall_count})"
+                )
+            else:
+                self.get_logger().info("Wheel stall cleared: wheel odometry resumed")
+            self.stalled_pub.publish(Bool(data=stalled))
 
     def imu_callback(self, msg: Imu):
         self.last_imu_time = self.get_clock().now()
@@ -242,6 +321,8 @@ class BaseControllerNode(Node):
         dt = (now - self.prev_time).nanoseconds / 1e9
 
         if self.backend == "real":
+            if self.motor_load_enabled:
+                self._update_motor_load(now)
             odom_data = self._compute_real_odom(now, dt)
         else:
             odom_data = integrate_fake_motion(
@@ -364,7 +445,9 @@ class BaseControllerNode(Node):
         self.prev_position_r = current_position_r
         self.prev_position_l = current_position_l
 
-        if self._should_hold_startup_motion(now, odom_delta["vx"], odom_delta["vth"]):
+        if self.motor_stall_state.stalled or self._should_hold_startup_motion(
+            now, odom_delta["vx"], odom_delta["vth"]
+        ):
             return {
                 "pose": self.pose_state,
                 "vx": 0.0,

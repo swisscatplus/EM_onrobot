@@ -187,3 +187,34 @@ def test_startup_motion_gate_allows_motion_once_imu_confirms_and_resets_after_st
     assert reset_action == "allow"
     assert not gate_state.motion_confirmed
     assert not gate_state.stall_active
+
+def test_signed_16bit():
+    from em_robot.differential_drive import signed_16bit
+    assert signed_16bit(0) == 0
+    assert signed_16bit(150) == 150
+    assert signed_16bit(65535) == -1
+    assert signed_16bit(65536 - 300) == -300
+
+
+def test_motor_stall_needs_time_and_command():
+    from em_robot.differential_drive import MotorStallState, update_motor_stall
+    st = MotorStallState()
+    kw = dict(load_threshold=500.0, min_time_s=0.3)
+    # high load but not commanded -> never stalled
+    assert not update_motor_stall(st, load_r=900, load_l=0, commanded=False, now_s=0.0, **kw)
+    assert not update_motor_stall(st, load_r=900, load_l=0, commanded=False, now_s=1.0, **kw)
+    # commanded + high load: only after min_time
+    assert not update_motor_stall(st, load_r=-700, load_l=100, commanded=True, now_s=2.0, **kw)
+    assert not update_motor_stall(st, load_r=-700, load_l=100, commanded=True, now_s=2.2, **kw)
+    assert update_motor_stall(st, load_r=-700, load_l=100, commanded=True, now_s=2.31, **kw)
+    # hysteresis: still stalled just under the threshold, cleared below 80 %
+    assert update_motor_stall(st, load_r=450, load_l=0, commanded=True, now_s=2.4, **kw)
+    assert not update_motor_stall(st, load_r=350, load_l=0, commanded=True, now_s=2.5, **kw)
+    # a short spike (acceleration) does not trigger
+    st = MotorStallState()
+    update_motor_stall(st, load_r=900, load_l=900, commanded=True, now_s=5.0, **kw)
+    update_motor_stall(st, load_r=200, load_l=200, commanded=True, now_s=5.1, **kw)
+    assert not update_motor_stall(st, load_r=900, load_l=900, commanded=True, now_s=5.35, **kw)
+    # stop command clears immediately
+    st = MotorStallState(stalled=True, high_load_since=0.0)
+    assert not update_motor_stall(st, load_r=900, load_l=900, commanded=False, now_s=9.0, **kw)
