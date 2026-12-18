@@ -43,10 +43,7 @@ except ImportError:  # pragma: no cover - depends on runtime image
 ADDR_TORQUE_ENABLE = 64
 ADDR_GOAL_VELOCITY = 104
 ADDR_PROFILE_ACCELERATION = 108
-<<<<<<< HEAD
-=======
 ADDR_PRESENT_LOAD = 126   # X-series: "Present Load" (XL/XC) or "Present Current" (XM/XH), 2 bytes, signed
->>>>>>> dev
 ADDR_PRESENT_POSITION = 132
 TORQUE_ENABLE = 1
 
