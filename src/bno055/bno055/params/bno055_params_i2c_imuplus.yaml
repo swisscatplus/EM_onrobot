@@ -40,7 +40,7 @@ bno055:
     placement_axis_remap: "P2"
     acc_factor: 100.0
     mag_factor: 16000000.0
-    gyr_factor: 900.0
+    gyr_factor: 930.0
     grav_factor: 100.0
     set_offsets: false
     offset_acc: [0xFFEC, 0x00A5, 0xFFE8]
