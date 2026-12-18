@@ -77,11 +77,49 @@ You need:
 - the robot with its Raspberry Pi, camera, BNO055 IMU, U2D2 adapter and the two Dynamixel motors
 - a charged battery (the U2D2 does **not** power the motors: the motors need the battery)
 - a laptop on the same Wi-Fi network as the robot
-- an internet connection for the robot during setup (to download the Docker image)
+- a new SD card (a "High Endurance" one, see the warning at the top) and an SD card reader
+- an internet connection for the robot during setup (to install Docker and download the Docker image). The robot only needs it **temporarily**: Wi-Fi from a phone hotspot or a network cable to a network with internet is enough.
+
+### 0. Prepare the SD card and get the Pi online
+
+On your laptop, install [Raspberry Pi Imager](https://www.raspberrypi.com/software/) and write the operating system:
+
+1. **Choose Device**: your Raspberry Pi model.
+2. **Choose OS**: *Raspberry Pi OS (other)* → **Raspberry Pi OS Lite (64-bit)**. It must be a 64-bit system (the Docker image is built for `arm64`). You do not need the desktop version.
+3. **Choose Storage**: your SD card.
+4. When Imager offers to customise the OS (the *Edit Settings* button, or the customisation pages in newer versions), fill in:
+   - **Hostname**: the robot's name, for example `robot2` (use the same number as the namespace of [step 4](#4-give-the-robot-its-name))
+   - **Username and password**: write them down, you need them to SSH in
+   - **Wi-Fi**: the name and password of a network **with internet access**
+   - **Enable SSH**: yes, with password authentication
+5. Write the card, put it in the Raspberry Pi, and power the robot on (battery connected). Wait about two minutes for the first boot.
+
+Then find the robot and check that it has internet (this is the only step where the internet is needed):
+
+```bash
+ssh <user>@<hostname>.local      # for example ssh pi@robot2.local
+ping -c 3 github.com
+```
+
+If `<hostname>.local` is not found, look for the robot's IP address in your router or hotspot, and use `ssh <user>@<robot-ip>`.
+
+Install the tools used by the next steps:
+
+```bash
+sudo apt update
+sudo apt install -y git curl
+```
+
+**Check:** `ping -c 3 github.com` gets answers, and `git --version` prints a version.
+
+> [!NOTE]
+> At the end of the setup, the robot must be on the same network as the computer that controls it (see [Talking to the robot from your laptop](#talking-to-the-robot-from-your-laptop)). If that is not the network you used for the setup, add it now with `sudo nmtui` → *Activate a connection* / *Edit a connection*. The Pi remembers both networks.
 
 ### 1. Connect to the Raspberry Pi
 
-From your laptop, connect over SSH. Replace `<user>` and `<robot-ip>` with the robot's values (ask your supervisor):
+If you did step 0, you are already connected over SSH: go to step 2.
+
+Otherwise, from your laptop, connect over SSH. Replace `<user>` and `<robot-ip>` with the robot's values (ask your supervisor):
 
 ```bash
 ssh <user>@<robot-ip>
@@ -193,6 +231,8 @@ docker login ghcr.io -u <your-github-username>
 ```
 
 Paste the token when it asks for a password.
+
+No token? Ask your supervisor, or copy the Docker login from a robot that already works. The last resort is to build the image on the robot with `ALLOW_LOCAL_BASE_BUILD=1 ./scripts/deploy_dev.sh`, but this takes a very long time on a Raspberry Pi.
 
 ### 8. Deploy
 
@@ -380,6 +420,31 @@ The runtime URDF used by `robot_state_publisher` is packaged with `em_robot` at 
    - `/root/.ros/log` and `/tmp` in RAM (tmpfs)
    - host networking, so ROS discovery works on the robot's network
    - access to `/dev` (motors, camera, I2C)
+
+### Docker images: which one is used, and is it up to date?
+
+`deploy_dev.sh` only uses the **base image**, `ghcr.io/swisscatplus/em_onrobot/em_robot_base:latest`. It contains ROS 2 and the libraries (libcamera, picamera2, Dynamixel SDK, ...), but **not our code**. The code comes from this repository, which is mounted into the container. So:
+
+- new robot code reaches the robot with `git pull` + `./scripts/deploy_dev.sh`. You never need to rebuild an image for that.
+- the base image only has to be rebuilt when [`docker/Dockerfile.base`](./docker/Dockerfile.base) changes (new system or Python dependency).
+- the `em_robot` image built by `scripts/deployImage.sh` bakes the code into an image. `deploy_dev.sh` does not use it.
+
+To check whether the base image is older than the Dockerfile, run this on a robot or a computer that is logged in to `ghcr.io`:
+
+```bash
+git log -1 --format='Dockerfile.base last changed: %ad' --date=short -- docker/Dockerfile.base
+docker pull ghcr.io/swisscatplus/em_onrobot/em_robot_base:latest
+docker image inspect ghcr.io/swisscatplus/em_onrobot/em_robot_base:latest --format 'Image built: {{.Created}}'
+```
+
+If the image is older than the Dockerfile, rebuild and publish it. Run this on a Raspberry Pi (the image is `arm64`), logged in with a token that has the `write:packages` permission. The build takes a long time:
+
+```bash
+./scripts/buildBase.sh
+```
+
+> [!NOTE]
+> `deploy_dev.sh` prefers a local image called `em_robot_base:local` if one exists, even when the registry has a newer one. To force a fresh download, run `docker rmi em_robot_base:local` first.
 
 ### Ubuntu validation
 
